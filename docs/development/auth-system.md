@@ -9,11 +9,14 @@ hook, or checking or adding a grant.
 - `internal/config/auth.go`: hook names, settings types, YAML decoding,
   load-time validation, `Config.EffectiveAuth()`.
 - `internal/auth/`: the runtime side.
-  - `auth.go`: `Decision`, `Hook`, the `constructors` table, `NewHooks`.
-  - `identity.go`: `Identity` and `Credential`.
+  - `auth.go`: `Decision`, `Hook`, `Logger`, the `constructors` table,
+    `NewHooks`.
+  - `identity.go`: `Identity`, `Credential` and the subject.
   - `context.go`: `NewContext`, `FromRequest` and `Has`, how handlers read
     the allowing hook's `Identity` and grants.
   - `hook_<name>.go`: one file per hook, e.g. `hook_apikeys.go`.
+  - `authfile.go`: the `authFile` format (roles, keys, grant lists) and its
+    checks; `hook_authfile.go` is the hook that reads and re-reads it.
   - `grant/`: what an allowed request may do (authorization).
     - `kind.go`: `Grant`, `Kind[T]`, and `flag`/`newKind` for declaring
       kinds.
@@ -26,7 +29,9 @@ hook, or checking or adding a grant.
 - `internal/server/auth.go`: `CreateAuthMiddleware` runs the chain, and
   `isCrossSiteBasicAuth` is the GHSA-g4gp-qf3f-4x4w check.
 - `internal/server/server.go`: `New` builds the hooks into
-  `Server.authHooks`, and `routes()` wraps routes with the middleware.
+  `Server.authHooks`, and `routes()` registers every route through a
+  `routeTable` (`internal/server/route_table.go`), which puts each one behind
+  the auth chain and one access grant, or marks it public.
 - `internal/swaputil/http.go`: `ExtractAPIKeyWithSource` reads the key
   (Basic password, then Bearer, then `x-api-key`) and says where it came
   from.
@@ -117,6 +122,8 @@ Rules every hook relies on:
 - **Set grants on Allow.** Only the allowing hook's grants reach the
   handlers, and a request with none can do nothing that checks a grant. See
   [Grants](#grants).
+- **Set the subject on Allow when the hook knows who it is.** `authFile` sets
+  the key's name with `id.SetSubject`. It is logged, so never key material.
 - **Never log or store key material**, including on the `Identity` or in a
   grant.
 - Compare secrets with `crypto/subtle.ConstantTimeCompare` against every
@@ -131,8 +138,14 @@ Building:
 - `server.New` calls `auth.NewHooks(cfg.EffectiveAuth())` before anything
   else. A constructor error (e.g. an unreadable file) fails startup, or on a
   hot reload keeps the old server running and logs the error.
-- Files a hook reads are read in its constructor, so they change only on a
-  config reload.
+- Files a hook reads are read in its constructor. A hook that re-reads its
+  file at runtime (`authFile`) does it on the request path, at most every
+  few seconds, not in a goroutine: hooks have no `Close`, and a config
+  reload builds a new chain, so a goroutine would outlive its hook.
+- `NewHooks` takes a `Logger` (may be nil) and hands each constructor one
+  that prefixes messages with the hook's name, for events outside a single
+  request, such as a file changing. Per-request decisions are logged by the
+  middleware.
 - Routes outside the chain: `/health`, `/wol-health`, `/favicon.ico`,
   `/ui/site.webmanifest` and its two icons. Everything else, including
   Tailcat requests, goes through it.
@@ -181,7 +194,20 @@ Current kinds:
 | Kind | Value | Matches |
 |------|-------|---------|
 | `Root` (`grant_root.go`) | flag | every query |
+| `Inference` (`grant_inference.go`) | flag | the model endpoints and `/v1/models` |
+| `Upstream` (`grant_upstream.go`) | flag | `/upstream/`, `/comfyui/`, `/audiocpp/` |
+| `Operator` (`grant_operator.go`) | flag | the UI, `/api/*`, `/logs`, `/metrics`, `/running`, `/unload` |
 | `Model` (`grant_model.go`) | `string` pattern | the fully qualified local or peer model ID a request is routed to |
+
+`Inference`, `Upstream` and `Operator` are access grants: every route that
+goes through the auth chain needs exactly one, checked by the `routeTable`
+before the handler runs (`403 forbidden: <grant> not granted`).
+`TestServer_RouteAccess` lists every route with its grant, so adding a route
+means adding it there too.
+
+`/v1/models` lists only what `Model` allows (`Server.modelNameGranted`): an
+alias by its model, a peer model by its fully qualified name, a selector
+when any target is allowed.
 
 `Model` patterns: `*` matches within one `/`-separated segment, `**`
 across segments, everything else is literal. `mysource/qwen*` matches
@@ -204,9 +230,10 @@ exception; it is internal and has no `Identity`.
 ### Adding a grant kind
 
 1. Declare it in `grant/grant_<var>.go` with a doc comment saying what it
-   allows. Use `flag(name)` for yes/no grants, or `newKind(name, compile,
-   match)` for typed ones: `compile` turns a stored value into the form
-   `match(have, want)` compares, once, in `Set`.
+   allows. Use `flag(name)` for yes/no grants, or `newKind(name, parse,
+   compile, match)` for typed ones: `parse` reads the value written in a
+   config file and rejects ones that can never match, `compile` turns a
+   stored value into the form `match(have, want)` compares, once, in `Set`.
 2. Write the match rule so that a missing grant denies. A limit is a grant
    too: unset means not allowed, not unlimited.
 3. Check it in the handler with `auth.Has`, or in route middleware for a
@@ -215,8 +242,10 @@ exception; it is internal and has no `Identity`.
 5. Test the match rule in `grant/grant_<var>_test.go` (`TestGrant_<Kind>`, a
    table of grant, query and result), and the handler's 403.
 
-Kind names will become config vocabulary (a per-key `grants:` list), so
-treat them as public API.
+Kind names are config vocabulary: `grant.Parse` reads them from an
+`authFile`'s `grants:` lists (`- root`, `- model: "qwen*"`), so treat them as
+public API. A new kind that gates something already reachable takes access
+away from existing `authFile` keys; prefer kinds that only widen.
 
 ## Adding a hook
 
@@ -233,7 +262,7 @@ Example: a hook named `myHook` with a `path` setting.
 2. **`internal/auth/hook_myhook.go`**
    - Unexported type `hookMyHook` with
      `Auth(*http.Request, *Identity) (Decision, error)`.
-   - Constructor `newHookMyHook(s config.AuthHookSettings) (authorizer, error)`
+   - Constructor `newHookMyHook(s config.AuthHookSettings, log Logger) (authorizer, error)`
      that starts with `settings := s.(*config.AuthMyHookSettings)`. The
      assertion may panic: a mismatch is a bug in the two tables, caught by
      `TestAuth_ConstructorsMatchConfig`.

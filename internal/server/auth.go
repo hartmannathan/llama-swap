@@ -37,7 +37,7 @@ func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middl
 					logger.Debugf("auth.%s: %s %s %s", h.Name(), d, r.Method, r.URL.Path)
 					continue
 				}
-				logger.Debugf("auth.%s: allow %s %s (credential: %s, grants: %s)", h.Name(), r.Method, r.URL.Path, id.Credential(), id.Grants())
+				logger.Debugf("auth.%s: allow %s %s (credential: %s, subject: %q, grants: %s)", h.Name(), r.Method, r.URL.Path, id.Credential(), id.Subject(), id.Grants())
 				if id.Credential() == auth.CredentialBasic && isCrossSiteBasicAuth(r) {
 					swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: cross-site request with browser credentials")
 					return
